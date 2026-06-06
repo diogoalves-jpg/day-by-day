@@ -1,5 +1,12 @@
 import { useState, useEffect, useRef } from 'react';
-import { ChevronLeft, ChevronRight, Plus, X, BookOpen, Image, Pencil, Check } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Plus, X, BookOpen, ImageIcon, Pencil, Check } from 'lucide-react';
+import { collection, getDocs, doc, getDoc, setDoc } from 'firebase/firestore';
+import { db } from '../firebase';
+import { useAuth } from '../contexts/AuthContext';
+import { toDateStr, GOALS } from '../lib/goals';
+import { useDay } from '../hooks/useDay';
+import { useSettings } from '../hooks/useSettings';
+import { compressImage } from '../lib/imageUtils';
 
 const MOODS = [
   { value: 'great', emoji: '😄', label: 'Great' },
@@ -8,10 +15,12 @@ const MOODS = [
   { value: 'low',   emoji: '😕', label: 'Low'   },
   { value: 'bad',   emoji: '😞', label: 'Bad'   },
 ];
-import { collection, getDocs, doc, getDoc, setDoc } from 'firebase/firestore';
-import { db } from '../firebase';
-import { useAuth } from '../contexts/AuthContext';
-import { toDateStr, GOALS } from '../lib/goals';
+
+const COUNTER_GOALS = {
+  water:   { unit: 'ml',   logKey: 'waterLog',   placeholder: 'How many ml?' },
+  protein: { unit: 'g',    logKey: 'proteinLog',  placeholder: 'How many grams?' },
+  kcals:   { unit: 'kcal', logKey: 'kcalsLog',    placeholder: 'How many kcal?' },
+};
 
 const C = {
   bg: '#E8F0FA', card: '#FFFFFF', green: '#4A7C59',
@@ -41,22 +50,68 @@ function SectionLabel({ children }) {
     textTransform: 'uppercase', color: C.muted, marginBottom: 12 }}>{children}</p>;
 }
 
-function DayDetailSheet({ dateStr, onClose, allDays }) {
-  const { user } = useAuth();
-  const [photos, setPhotos] = useState([]);
+function DayEditSheet({ dateStr, onClose, onDayUpdated }) {
+  const { day, loading, updateGoal, updateJournal, updateMood, addLog, removeLog, addPhoto, removePhoto } = useDay(dateStr);
+  const { descriptions } = useSettings();
+  const [journalText, setJournalText] = useState('');
+  const [journalSaved, setJournalSaved] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [addingFor, setAddingFor] = useState(null);
+  const [addInput, setAddInput] = useState('');
+  const [logOpenFor, setLogOpenFor] = useState(null);
+  const fileRef = useRef();
 
-  useEffect(() => {
-    if (!user || !dateStr) return;
-    getDocs(collection(db, 'users', user.uid, 'days', dateStr, 'photos'))
-      .then(snap => setPhotos(snap.docs.map(d => ({ id: d.id, ...d.data() })).sort((a,b) => a.timestamp-b.timestamp)));
-  }, [dateStr, user?.uid]);
-
-  const data = allDays[dateStr];
   const date = new Date(dateStr + 'T12:00:00');
   const label = date.toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric' });
-  const pct = data?.completionPercent ?? 0;
-  const goals = data?.goals || {};
-  const completedGoals = GOALS.filter(g => goals[g.id]);
+
+  const openAdd = (goalId) => { setAddingFor(goalId); setAddInput(''); setLogOpenFor(null); };
+  const closeAdd = () => { setAddingFor(null); setAddInput(''); };
+  const toggleLog = (goalId) => setLogOpenFor(prev => prev === goalId ? null : goalId);
+
+  const confirmAdd = async (goalId) => {
+    const val = parseInt(addInput, 10);
+    if (!val || val <= 0) return;
+    await addLog(goalId, val);
+    closeAdd();
+    onDayUpdated?.();
+  };
+
+  const handleGoalToggle = async (goalId, value) => {
+    await updateGoal(goalId, value);
+    onDayUpdated?.();
+  };
+
+  const handleMood = async (value) => {
+    await updateMood(value);
+    onDayUpdated?.();
+  };
+
+  const handleJournalBlur = async () => {
+    const text = journalText !== '' ? journalText : (day?.journal || '');
+    await updateJournal(text);
+    setJournalSaved(true);
+    setTimeout(() => setJournalSaved(false), 2000);
+    onDayUpdated?.();
+  };
+
+  const handlePhotoUpload = async (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    setUploading(true);
+    try {
+      const base64 = await compressImage(file);
+      await addPhoto(base64);
+      onDayUpdated?.();
+    } finally {
+      setUploading(false);
+      e.target.value = '';
+    }
+  };
+
+  const goals = day?.goals || {};
+  const completedCount = Object.values(goals).filter(Boolean).length;
+  const percent = Math.round((completedCount / GOALS.length) * 100);
+  const journalValue = journalText !== '' ? journalText : (day?.journal || '');
 
   return (
     <>
@@ -70,7 +125,7 @@ function DayDetailSheet({ dateStr, onClose, allDays }) {
       <div style={{
         position: 'fixed', bottom: 0, left: 0, right: 0, zIndex: 201,
         background: '#fff', borderRadius: '24px 24px 0 0',
-        maxHeight: '80dvh', overflow: 'auto',
+        maxHeight: '90dvh', overflow: 'auto',
         paddingBottom: 'calc(24px + env(safe-area-inset-bottom))',
         boxShadow: '0 -8px 40px rgba(0,0,0,0.15)',
       }}>
@@ -79,14 +134,14 @@ function DayDetailSheet({ dateStr, onClose, allDays }) {
           <div style={{ width: 36, height: 4, background: '#E0DAD5', borderRadius: 2 }} />
         </div>
 
-        <div style={{ padding: '8px 20px 16px' }}>
+        <div style={{ padding: '8px 20px 20px', display: 'flex', flexDirection: 'column', gap: 24 }}>
           {/* Header */}
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 20 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
             <div>
               <p style={{ fontSize: 13, color: C.muted, marginBottom: 2 }}>{label}</p>
               <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                <div style={{ width: 10, height: 10, borderRadius: '50%', background: getHeatColor(pct) || '#DDD' }} />
-                <span style={{ fontSize: 15, fontWeight: 600 }}>{pct}% completed</span>
+                <div style={{ width: 10, height: 10, borderRadius: '50%', background: getHeatColor(percent) || '#DDD' }} />
+                <span style={{ fontSize: 15, fontWeight: 600 }}>{percent}% completed</span>
               </div>
             </div>
             <button onClick={onClose} style={{ background: '#E8F0FA', border: 'none', borderRadius: '50%',
@@ -95,73 +150,213 @@ function DayDetailSheet({ dateStr, onClose, allDays }) {
             </button>
           </div>
 
-          {/* Mood */}
-          {data?.mood && (() => {
-            const m = MOODS.find(x => x.value === data.mood);
-            return m ? (
-              <div style={{ marginBottom: 20 }}>
-                <SectionLabel>Mood</SectionLabel>
-                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8,
-                  background: 'rgba(74,124,89,0.08)', border: '1px solid rgba(74,124,89,0.2)',
-                  borderRadius: 12, padding: '8px 14px' }}>
-                  <span style={{ fontSize: 22 }}>{m.emoji}</span>
-                  <span style={{ fontSize: 14, fontWeight: 600, color: C.green }}>{m.label}</span>
+          {loading ? (
+            <div style={{ textAlign: 'center', padding: '24px 0', color: C.muted, fontSize: 14 }}>Loading…</div>
+          ) : (
+            <>
+              {/* Mood */}
+              <div>
+                <SectionLabel>How was your mood?</SectionLabel>
+                <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6 }}>
+                  {MOODS.map((m) => {
+                    const selected = day?.mood === m.value;
+                    return (
+                      <button key={m.value} onClick={() => handleMood(selected ? null : m.value)} style={{
+                        flex: 1, display: 'flex', flexDirection: 'column',
+                        alignItems: 'center', justifyContent: 'center',
+                        gap: 5, padding: '12px 4px', borderRadius: 18, border: 'none', cursor: 'pointer',
+                        background: selected ? 'rgba(74,124,89,0.12)' : C.card,
+                        boxShadow: selected ? 'none' : C.shadow,
+                        outline: selected ? '1.5px solid rgba(74,124,89,0.35)' : `1px solid ${C.border}`,
+                        transition: 'all 0.15s',
+                        transform: selected ? 'scale(1.06)' : 'scale(1)',
+                      }}>
+                        <span style={{ fontSize: 26, lineHeight: 1 }}>{m.emoji}</span>
+                        <span style={{ fontSize: 10, fontWeight: 600, color: selected ? C.green : C.muted }}>{m.label}</span>
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
-            ) : null;
-          })()}
 
-          {/* Goals achieved */}
-          {completedGoals.length > 0 && (
-            <div style={{ marginBottom: 20 }}>
-              <SectionLabel>Goals completed</SectionLabel>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-                {completedGoals.map(g => (
-                  <div key={g.id} style={{
-                    background: 'rgba(74,124,89,0.1)', border: '1px solid rgba(74,124,89,0.2)',
-                    borderRadius: 10, padding: '6px 12px', fontSize: 13, fontWeight: 500,
-                    color: C.green, display: 'flex', alignItems: 'center', gap: 6,
+              {/* Goals */}
+              <div>
+                <SectionLabel>Daily Goals</SectionLabel>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  {GOALS.map((goal) => {
+                    const done = !!goals[goal.id];
+                    const cfg = COUNTER_GOALS[goal.id];
+                    const log = cfg ? (day?.[cfg.logKey] || []) : [];
+                    const total = log.reduce((s, e) => s + e.amount, 0);
+                    const hasCounter = !!cfg;
+                    const isAdding = addingFor === goal.id;
+                    const isLogOpen = logOpenFor === goal.id;
+                    const btnRadius = hasCounter ? '18px 18px 0 0' : '18px';
+                    const cardOutline = done ? '1px solid rgba(74,124,89,0.25)' : `1px solid ${C.border}`;
+
+                    return (
+                      <div key={goal.id}>
+                        <button onClick={() => handleGoalToggle(goal.id, !done)} style={{
+                          width: '100%', display: 'flex', alignItems: 'center', gap: 14,
+                          padding: '14px 16px', borderRadius: btnRadius, border: 'none', cursor: 'pointer',
+                          background: done ? 'rgba(74,124,89,0.1)' : C.card,
+                          boxShadow: done ? 'none' : C.shadow,
+                          outline: cardOutline, transition: 'all 0.2s', textAlign: 'left',
+                        }}>
+                          <div style={{
+                            width: 42, height: 42, borderRadius: 14, flexShrink: 0,
+                            background: done ? 'rgba(74,124,89,0.15)' : '#EBF2FA',
+                            display: 'flex', alignItems: 'center', justifyContent: 'center',
+                            fontSize: done ? 0 : 20, transition: 'all 0.2s',
+                          }}>
+                            {done ? <Check size={20} color={C.green} strokeWidth={2.5} /> : goal.emoji}
+                          </div>
+                          <div style={{ flex: 1, minWidth: 0 }}>
+                            <p style={{ fontSize: 15, fontWeight: 600, lineHeight: 1.2,
+                              color: done ? C.green : C.text,
+                              textDecoration: done ? 'line-through' : 'none', opacity: done ? 0.75 : 1,
+                            }}>{goal.label}</p>
+                            <p style={{ fontSize: 12, color: C.muted, marginTop: 2, overflow: 'hidden',
+                              textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{descriptions[goal.id]}</p>
+                          </div>
+                          <div style={{
+                            width: 24, height: 24, borderRadius: '50%', flexShrink: 0,
+                            border: done ? 'none' : '2px solid #DDD8D3',
+                            background: done ? C.green : 'transparent',
+                            display: 'flex', alignItems: 'center', justifyContent: 'center',
+                          }}>
+                            {done && <Check size={13} color="#fff" strokeWidth={3} />}
+                          </div>
+                        </button>
+
+                        {hasCounter && (
+                          <div style={{
+                            background: done ? 'rgba(74,124,89,0.06)' : '#EEF4FB',
+                            borderRadius: '0 0 18px 18px',
+                            outline: cardOutline, outlineOffset: -1,
+                            padding: '10px 16px 12px',
+                            boxShadow: done ? 'none' : C.shadow,
+                          }}>
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                              <span style={{ fontSize: 20, fontWeight: 800, color: done ? C.green : C.text }}>
+                                {total.toLocaleString()}
+                                <span style={{ fontSize: 12, fontWeight: 500, color: C.muted, marginLeft: 4 }}>{cfg.unit}</span>
+                              </span>
+                              <div style={{ display: 'flex', gap: 8 }}>
+                                <button onClick={() => { closeAdd(); toggleLog(goal.id); }} style={{
+                                  width: 32, height: 32, borderRadius: 10, border: 'none', cursor: 'pointer',
+                                  background: isLogOpen ? '#E8756A22' : '#DCE8F2',
+                                  color: isLogOpen ? '#E8756A' : C.muted,
+                                  fontSize: 18, fontWeight: 700, display: 'flex', alignItems: 'center', justifyContent: 'center',
+                                }}>−</button>
+                                <button onClick={() => isAdding ? closeAdd() : openAdd(goal.id)} style={{
+                                  width: 32, height: 32, borderRadius: 10, border: 'none', cursor: 'pointer',
+                                  background: isAdding ? C.green + '33' : C.green, color: '#fff',
+                                  fontSize: 18, fontWeight: 700, display: 'flex', alignItems: 'center', justifyContent: 'center',
+                                  boxShadow: isAdding ? 'none' : '0 2px 8px rgba(74,124,89,0.3)',
+                                }}>+</button>
+                              </div>
+                            </div>
+                            {isAdding && (
+                              <div style={{ display: 'flex', gap: 8, marginTop: 10, alignItems: 'center' }}>
+                                <input autoFocus type="number" inputMode="numeric"
+                                  value={addInput} onChange={e => setAddInput(e.target.value)}
+                                  onKeyDown={e => { if (e.key === 'Enter') confirmAdd(goal.id); if (e.key === 'Escape') closeAdd(); }}
+                                  placeholder={cfg.placeholder}
+                                  style={{ flex: 1, background: '#fff', border: `1px solid ${C.border}`,
+                                    borderRadius: 10, padding: '8px 12px', fontSize: 15,
+                                    outline: 'none', fontFamily: 'inherit', color: C.text }} />
+                                <button onClick={() => confirmAdd(goal.id)} style={{
+                                  width: 34, height: 34, borderRadius: 10, border: 'none', cursor: 'pointer',
+                                  background: C.green, color: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center',
+                                }}><Check size={16} strokeWidth={3} /></button>
+                                <button onClick={closeAdd} style={{
+                                  width: 34, height: 34, borderRadius: 10, border: 'none', cursor: 'pointer',
+                                  background: '#DCE8F2', color: C.muted, display: 'flex', alignItems: 'center', justifyContent: 'center',
+                                }}><X size={15} /></button>
+                              </div>
+                            )}
+                            {isLogOpen && (
+                              <div style={{ marginTop: 10 }}>
+                                {log.length === 0 ? (
+                                  <p style={{ fontSize: 12, color: C.muted, fontStyle: 'italic' }}>No entries yet.</p>
+                                ) : (
+                                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                                    {log.map(e => (
+                                      <div key={e.id} style={{
+                                        display: 'flex', alignItems: 'center', gap: 5,
+                                        background: '#fff', border: `1px solid ${C.border}`,
+                                        borderRadius: 8, padding: '4px 8px 4px 10px', fontSize: 13, fontWeight: 600,
+                                      }}>
+                                        {e.amount.toLocaleString()}{cfg.unit}
+                                        <button onClick={() => { removeLog(goal.id, e.id); onDayUpdated?.(); }} style={{
+                                          background: 'none', border: 'none', cursor: 'pointer',
+                                          color: '#E8756A', padding: 0, lineHeight: 1, fontSize: 16, fontWeight: 700,
+                                        }}>×</button>
+                                      </div>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Journal */}
+              <div>
+                <SectionLabel>
+                  Journal {journalSaved && <span style={{ color: C.green, textTransform: 'none', letterSpacing: 0, fontWeight: 500 }}>· Saved</span>}
+                </SectionLabel>
+                <div style={{ background: C.card, borderRadius: 20, boxShadow: C.shadow, border: `1px solid ${C.border}` }}>
+                  <textarea style={{
+                    width: '100%', padding: '16px', background: 'transparent', border: 'none',
+                    resize: 'none', outline: 'none', fontSize: 15, lineHeight: 1.6,
+                    color: C.text, fontFamily: "'Inter', sans-serif", borderRadius: 20, minHeight: 100,
+                    boxSizing: 'border-box',
+                  }}
+                    placeholder="How was your day? Write a few words…"
+                    value={journalValue}
+                    onChange={(e) => setJournalText(e.target.value)}
+                    onBlur={handleJournalBlur}
+                  />
+                </div>
+              </div>
+
+              {/* Photos */}
+              <div>
+                <SectionLabel>Photos</SectionLabel>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
+                  {(day?.photos || []).map((photo) => (
+                    <div key={photo.id} style={{ position: 'relative', width: 90, height: 90, borderRadius: 16, overflow: 'hidden', boxShadow: C.shadow }}>
+                      <img src={photo.base64} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                      <button onClick={() => { removePhoto(photo.id); onDayUpdated?.(); }} style={{
+                        position: 'absolute', top: 5, right: 5,
+                        background: 'rgba(0,0,0,0.5)', border: 'none', borderRadius: '50%',
+                        width: 22, height: 22, display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer',
+                      }}>
+                        <X size={12} color="#fff" />
+                      </button>
+                    </div>
+                  ))}
+                  <button onClick={() => fileRef.current?.click()} disabled={uploading} style={{
+                    width: 90, height: 90, borderRadius: 16,
+                    border: '2px dashed #D5CFC9', background: 'rgba(255,255,255,0.6)',
+                    display: 'flex', flexDirection: 'column', alignItems: 'center',
+                    justifyContent: 'center', gap: 5, cursor: uploading ? 'default' : 'pointer',
+                    color: C.muted, opacity: uploading ? 0.5 : 1,
                   }}>
-                    <span>{g.emoji}</span> {g.label}
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {/* Journal */}
-          {data?.journal ? (
-            <div style={{ marginBottom: 20 }}>
-              <SectionLabel>Journal</SectionLabel>
-              <div style={{ background: '#EEF4FB', borderRadius: 16, padding: '14px 16px' }}>
-                <div style={{ display: 'flex', gap: 10 }}>
-                  <BookOpen size={16} color={C.muted} style={{ flexShrink: 0, marginTop: 2 }} />
-                  <p style={{ fontSize: 14, lineHeight: 1.7, color: C.text }}>{data.journal}</p>
+                    <ImageIcon size={22} color={C.muted} />
+                    <span style={{ fontSize: 10, fontWeight: 600 }}>{uploading ? 'Saving…' : 'Add photo'}</span>
+                  </button>
+                  <input ref={fileRef} type="file" accept="image/*" style={{ display: 'none' }} onChange={handlePhotoUpload} />
                 </div>
               </div>
-            </div>
-          ) : null}
-
-          {/* Photos */}
-          {photos.length > 0 && (
-            <div>
-              <SectionLabel>Photos</SectionLabel>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-                {photos.map(p => (
-                  <img key={p.id} src={p.base64} alt="" style={{
-                    width: 90, height: 90, objectFit: 'cover', borderRadius: 14,
-                    boxShadow: C.shadow,
-                  }} />
-                ))}
-              </div>
-            </div>
-          )}
-
-          {!data && (
-            <div style={{ textAlign: 'center', padding: '24px 0', color: C.muted }}>
-              <Image size={32} color="#D5CFC9" style={{ margin: '0 auto 10px' }} />
-              <p style={{ fontSize: 14 }}>No data for this day yet.</p>
-            </div>
+            </>
           )}
         </div>
       </div>
@@ -283,15 +478,19 @@ export default function Calendar() {
           const color = getHeatColor(pct);
           const isToday = dateStr === todayStr;
 
+          const isFuture = dateStr > todayStr;
+
           return (
-            <button key={i} onClick={() => setSelectedDate(dateStr)} style={{
+            <button key={i} onClick={() => !isFuture && setSelectedDate(dateStr)} style={{
               aspectRatio: '1', display: 'flex', alignItems: 'center', justifyContent: 'center',
-              fontSize: 13, fontWeight: 600, borderRadius: 12, border: 'none', cursor: 'pointer',
+              fontSize: 13, fontWeight: 600, borderRadius: 12, border: 'none',
+              cursor: isFuture ? 'default' : 'pointer',
               background: color || '#fff',
-              color: color ? '#fff' : '#1A1A1A',
+              color: color ? '#fff' : isFuture ? '#C0C0C0' : '#1A1A1A',
               boxShadow: color ? '0 2px 8px rgba(0,0,0,0.12)' : '0 1px 4px rgba(0,0,0,0.06)',
               outline: isToday ? `2.5px solid ${C.green}` : 'none',
               outlineOffset: isToday ? 2 : 0,
+              opacity: isFuture ? 0.4 : 1,
               transition: 'transform 0.1s',
             }}>
               {cell.day}
@@ -390,7 +589,18 @@ export default function Calendar() {
       </div>
 
       {selectedDate && (
-        <DayDetailSheet dateStr={selectedDate} onClose={() => setSelectedDate(null)} allDays={allDays} />
+        <DayEditSheet
+          dateStr={selectedDate}
+          onClose={() => setSelectedDate(null)}
+          onDayUpdated={() => {
+            if (!user) return;
+            getDocs(collection(db, 'users', user.uid, 'days')).then(snap => {
+              const data = {};
+              snap.forEach(d => { data[d.id] = d.data(); });
+              setAllDays(data);
+            });
+          }}
+        />
       )}
 
       <div style={{ height: 8 }} />
